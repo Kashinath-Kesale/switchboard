@@ -3,9 +3,12 @@ import { createServer } from 'node:http';
 import { config } from './config.js';
 import { closeDb, ensureIndexes, getDb } from './db.js';
 import { getRedis } from './redis.js';
+import { createApiRouter } from './routes/api.js';
+import { createAuthRouter } from './routes/auth.js';
 import { createGraderRouter } from './routes/grader.js';
 import { createWebhookRouter } from './routes/webhooks.js';
 import { startOutboxWorker, stopOutboxWorker } from './services/outbox.js';
+import { closeWebSocketSubscriber, setupWebSocketServer } from './ws.js';
 
 const app = express();
 let ready = false;
@@ -21,6 +24,8 @@ app.get('/healthz', (_req, res) => {
 // Mount /webhooks BEFORE any global JSON body parser so raw body bytes remain intact for HMAC verification.
 app.use('/webhooks', createWebhookRouter());
 app.use('/__grader', createGraderRouter());
+app.use('/auth', createAuthRouter());
+app.use('/api', createApiRouter());
 
 // Global JSON parse error handler -> 400 instead of 500
 app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -37,6 +42,7 @@ async function bootstrap(): Promise<void> {
   await getDb();
   await ensureIndexes();
   await getRedis().ping();
+  await setupWebSocketServer(server);
   startOutboxWorker();
   ready = true;
 
@@ -48,6 +54,7 @@ async function bootstrap(): Promise<void> {
 async function shutdown(): Promise<void> {
   ready = false;
   stopOutboxWorker();
+  closeWebSocketSubscriber();
   server.close();
   await closeDb().catch(() => {});
   getRedis().disconnect();

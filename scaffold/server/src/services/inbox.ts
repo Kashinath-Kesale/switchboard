@@ -366,3 +366,142 @@ export async function resetAllData(): Promise<void> {
     await redis.del(...keys);
   }
 }
+
+export async function listConversations(params: {
+  workspace: string;
+  status?: 'open' | 'closed' | 'all';
+  limit?: number;
+  offset?: number;
+}) {
+  const { conversations } = await getCollections();
+  const limit = Math.max(1, Math.min(100, params.limit ?? 25));
+  const offset = Math.max(0, params.offset ?? 0);
+
+  const filter: Record<string, unknown> = { workspace: params.workspace };
+  if (params.status === 'open' || params.status === 'closed') {
+    filter.status = params.status;
+  }
+
+  const rows = await conversations
+    .find(filter)
+    .sort({ last_activity_at: -1, contact: 1 })
+    .skip(offset)
+    .limit(limit + 1)
+    .toArray();
+
+  const hasMore = rows.length > limit;
+  const items = rows.slice(0, limit).map((c) => ({
+    workspace: c.workspace,
+    contact: c.contact,
+    assignee: c.assignee ?? null,
+    status: c.status,
+    last_activity_at: c.last_activity_at.toISOString(),
+    last_message_preview: c.last_message_preview ?? null,
+  }));
+
+  return {
+    conversations: items,
+    hasMore,
+    nextOffset: hasMore ? offset + limit : null,
+  };
+}
+
+export async function getConversationThread(workspace: string, contact: string) {
+  const { conversations, messages } = await getCollections();
+  const [conversation, msgDocs] = await Promise.all([
+    conversations.findOne({ workspace, contact }),
+    messages
+      .find({ workspace, contact })
+      .sort({ occurred_at: 1, pigeon_message_id: 1, created_at: 1 })
+      .toArray(),
+  ]);
+
+  return {
+    conversation: conversation
+      ? {
+          workspace: conversation.workspace,
+          contact: conversation.contact,
+          assignee: conversation.assignee ?? null,
+          status: conversation.status,
+          last_activity_at: conversation.last_activity_at.toISOString(),
+          last_message_preview: conversation.last_message_preview ?? null,
+        }
+      : null,
+    messages: msgDocs.map((m) => ({
+      id: m._id?.toString() ?? m.pigeon_message_id ?? m.client_ref ?? '',
+      workspace: m.workspace,
+      contact: m.contact,
+      direction: m.direction,
+      text: m.text,
+      status: m.status ?? null,
+      client_ref: m.client_ref ?? null,
+      pigeon_message_id: m.pigeon_message_id ?? null,
+      occurred_at: m.occurred_at.toISOString(),
+    })),
+  };
+}
+
+export async function releaseConversation(params: {
+  workspace: string;
+  contact: string;
+  agent: string;
+  isAdmin: boolean;
+}): Promise<{ ok: true; statusCode: 200 } | { ok: false; statusCode: 404 | 409; error: string }> {
+  const { conversations } = await getCollections();
+  const now = new Date();
+  const filter: Record<string, unknown> = { workspace: params.workspace, contact: params.contact };
+  if (!params.isAdmin) {
+    filter.$or = [{ assignee: params.agent }, { assignee: null }];
+  }
+
+  const before = await conversations.findOneAndUpdate(
+    filter,
+    { $set: { assignee: null, updated_at: now } },
+    { returnDocument: 'before' },
+  );
+
+  if (!before) {
+    const existing = await conversations.findOne({ workspace: params.workspace, contact: params.contact });
+    if (!existing) {
+      return { ok: false, statusCode: 404, error: 'conversation not found' };
+    }
+    return { ok: false, statusCode: 409, error: 'conversation held by another agent' };
+  }
+
+  if (before.assignee !== null) {
+    await emitWorkspaceEvent(params.workspace, 'conversation.assigned', {
+      contact: params.contact,
+      assignee: null,
+    });
+  }
+
+  return { ok: true, statusCode: 200 };
+}
+
+export async function updateConversationStatus(params: {
+  workspace: string;
+  contact: string;
+  status: 'open' | 'closed';
+}): Promise<{ ok: true } | { ok: false; statusCode: 404; error: string }> {
+  const { conversations } = await getCollections();
+  const now = new Date();
+  const before = await conversations.findOneAndUpdate(
+    { workspace: params.workspace, contact: params.contact },
+    { $set: { status: params.status, updated_at: now } },
+    { returnDocument: 'before' },
+  );
+
+  if (!before) {
+    return { ok: false, statusCode: 404, error: 'conversation not found' };
+  }
+
+  if (before.status !== params.status) {
+    await emitWorkspaceEvent(params.workspace, 'conversation.status', {
+      contact: params.contact,
+      status: params.status,
+    });
+  }
+
+  return { ok: true };
+}
+
