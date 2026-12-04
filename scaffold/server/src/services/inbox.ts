@@ -7,6 +7,12 @@ export function isKnownWorkspace(workspace: unknown): workspace is string {
   return typeof workspace === 'string' && Object.prototype.hasOwnProperty.call(config.pigeon.apiKeys, workspace);
 }
 
+export function canTransitionOutboundStatus(current: OutboundStatus, next: OutboundStatus): boolean {
+  if (next === 'sent') return current === 'queued';
+  if (next === 'delivered' || next === 'failed') return current === 'queued' || current === 'sent';
+  return false;
+}
+
 function isMongoDuplicateError(err: unknown): boolean {
   return typeof err === 'object' && err !== null && (err as { code?: number }).code === 11000;
 }
@@ -14,22 +20,26 @@ function isMongoDuplicateError(err: unknown): boolean {
 async function ensureConversation(workspace: string, contact: string, activityAt: Date, preview?: string): Promise<void> {
   const { conversations } = await getCollections();
   const now = new Date();
-  await conversations.updateOne(
-    { workspace, contact },
-    {
-      $setOnInsert: {
-        workspace,
-        contact,
-        assignee: null,
-        status: 'open',
-        last_activity_at: activityAt,
-        last_message_preview: preview ?? null,
-        created_at: now,
-        updated_at: now,
+  try {
+    await conversations.updateOne(
+      { workspace, contact },
+      {
+        $setOnInsert: {
+          workspace,
+          contact,
+          assignee: null,
+          status: 'open',
+          last_activity_at: activityAt,
+          last_message_preview: preview ?? null,
+          created_at: now,
+          updated_at: now,
+        },
       },
-    },
-    { upsert: true },
-  );
+      { upsert: true },
+    );
+  } catch (err) {
+    if (!isMongoDuplicateError(err)) throw err;
+  }
 
   if (preview !== undefined) {
     await conversations.updateOne(
@@ -129,8 +139,9 @@ export async function handlePigeonWebhook(payload: unknown): Promise<WebhookProc
       return { statusCode: 200, body: { ok: true, ignored: 'unknown_status' } };
     }
 
-    const allowedPrevious: OutboundStatus[] =
-      nextStatus === 'sent' ? ['queued'] : ['queued', 'sent'];
+    const allowedPrevious: OutboundStatus[] = (['queued', 'sent', 'delivered', 'failed'] as OutboundStatus[]).filter(
+      (prev) => canTransitionOutboundStatus(prev, nextStatus),
+    );
 
     const { messages } = await getCollections();
     const now = new Date();
@@ -264,31 +275,39 @@ export async function claimConversation(params: {
 
   const { conversations } = await getCollections();
   let before: ConversationDoc | null = null;
-  try {
-    before = await conversations.findOneAndUpdate(
-      {
-        workspace,
-        contact,
-        $or: [{ assignee: null }, { assignee: agent }],
-      },
-      {
-        $set: { assignee: agent, updated_at: now },
-        $setOnInsert: {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      before = await conversations.findOneAndUpdate(
+        {
           workspace,
           contact,
-          status: 'open',
-          last_activity_at: now,
-          last_message_preview: null,
-          created_at: now,
+          $or: [{ assignee: null }, { assignee: agent }],
         },
-      },
-      { upsert: true, returnDocument: 'before' },
-    );
-  } catch (err) {
-    if (isMongoDuplicateError(err)) {
+        {
+          $set: { assignee: agent, updated_at: now },
+          $setOnInsert: {
+            workspace,
+            contact,
+            status: 'open',
+            last_activity_at: now,
+            last_message_preview: null,
+            created_at: now,
+          },
+        },
+        { upsert: true, returnDocument: 'before' },
+      );
+      break;
+    } catch (err) {
+      if (!isMongoDuplicateError(err)) throw err;
+      const current = await conversations.findOne({ workspace, contact });
+      if (current && current.assignee === agent) {
+        return { ok: true, statusCode: 200, conversation: current };
+      }
+      if (current && current.assignee === null && attempt === 0) {
+        continue;
+      }
       return { ok: false, statusCode: 409, error: 'conversation held by another agent' };
     }
-    throw err;
   }
 
   const after = await conversations.findOne({ workspace, contact });

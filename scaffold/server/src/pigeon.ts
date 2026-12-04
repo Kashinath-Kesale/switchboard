@@ -44,7 +44,7 @@ export function verifyPigeonSignature(
 
   const expected = crypto
     .createHmac('sha256', secret)
-    .update(`${timestampStr}.${rawBody.toString('utf8')}`)
+    .update(Buffer.concat([Buffer.from(`${timestampStr}.`, 'utf8'), rawBody]))
     .digest();
   const provided = Buffer.from(v1Hex, 'hex');
 

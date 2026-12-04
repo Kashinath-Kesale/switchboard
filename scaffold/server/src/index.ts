@@ -27,11 +27,18 @@ app.use('/__grader', createGraderRouter());
 app.use('/auth', createAuthRouter());
 app.use('/api', createApiRouter());
 
-// Global JSON parse error handler -> 400 instead of 500
+// Global body-parser error handler -> 4xx instead of 500
 app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
-  if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.parse.failed') {
-    res.status(400).json({ error: 'invalid json' });
-    return;
+  if (err && typeof err === 'object') {
+    const e = err as { type?: string; status?: number };
+    if (e.type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'invalid json' });
+      return;
+    }
+    if (typeof e.status === 'number' && e.status >= 400 && e.status < 500) {
+      res.status(e.status).json({ error: e.type ?? 'bad request' });
+      return;
+    }
   }
   next(err);
 });
