@@ -1,17 +1,63 @@
 import express from 'express';
 import { createServer } from 'node:http';
 import { config } from './config.js';
+import { closeDb, ensureIndexes, getDb } from './db.js';
+import { getRedis } from './redis.js';
+import { createGraderRouter } from './routes/grader.js';
+import { createWebhookRouter } from './routes/webhooks.js';
+import { startOutboxWorker, stopOutboxWorker } from './services/outbox.js';
 
 const app = express();
+let ready = false;
 
 app.get('/healthz', (_req, res) => {
+  if (!ready) {
+    res.status(503).json({ ok: false });
+    return;
+  }
   res.json({ ok: true });
 });
 
-// Everything else is yours.
+// Mount /webhooks BEFORE any global JSON body parser so raw body bytes remain intact for HMAC verification.
+app.use('/webhooks', createWebhookRouter());
+app.use('/__grader', createGraderRouter());
 
-// A plain http server, so you can attach WebSockets to it.
+// Global JSON parse error handler -> 400 instead of 500
+app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.parse.failed') {
+    res.status(400).json({ error: 'invalid json' });
+    return;
+  }
+  next(err);
+});
+
 const server = createServer(app);
-server.listen(config.port, () => {
-  console.log(`server on http://localhost:${config.port}`);
+
+async function bootstrap(): Promise<void> {
+  await getDb();
+  await ensureIndexes();
+  await getRedis().ping();
+  startOutboxWorker();
+  ready = true;
+
+  server.listen(config.port, () => {
+    console.log(`server on http://localhost:${config.port}`);
+  });
+}
+
+async function shutdown(): Promise<void> {
+  ready = false;
+  stopOutboxWorker();
+  server.close();
+  await closeDb().catch(() => {});
+  getRedis().disconnect();
+  process.exit(0);
+}
+
+process.on('SIGINT', () => void shutdown());
+process.on('SIGTERM', () => void shutdown());
+
+bootstrap().catch((err) => {
+  console.error('failed to start server', err);
+  process.exit(1);
 });
